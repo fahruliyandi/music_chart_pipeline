@@ -1,6 +1,11 @@
 import requests
 import time
 import random
+import sys
+from pathlib import Path
+import json
+import os
+from datetime import datetime, timezone, timedelta
 
 TIMEOUT_SECOND = 60
 DELAY_REQ_SECONDS = 1.0
@@ -8,6 +13,9 @@ BASE_URL = "https://rss.marketingtools.apple.com/api/v2/"
 MAX_ATTEMPT = 3
 BASE_DELAY = 2
 MAX_LIMIT = 100
+REGIONS = ["id", "us"]
+ROOT = Path(__file__).resolve().parents[1]
+WIB = timezone(timedelta(hours=7))
 
 
 class AppleMusicRetryableError(Exception):
@@ -39,6 +47,9 @@ def fetch(region: str, limit: int) -> dict:
 
     if limit > MAX_LIMIT or limit <= 0:
         raise AppleMusicFatalError(f"{region} : Limit is invalid :{limit}")
+
+    if region not in REGIONS:
+        raise AppleMusicFatalError(f"region {region} is not in {REGIONS} ")
 
     _throttle()
 
@@ -74,7 +85,7 @@ def fetch(region: str, limit: int) -> dict:
         raise AppleMusicFatalError(f"{region} : Attribute data is not valid")
 
     if len(_as_list(obj_feed["results"])) == 0:
-        raise AppleMusicRetryableError(f"{region} : feed result is empty")
+        raise AppleMusicRetryableError(f"{region} : feed results is empty")
 
     return data
 
@@ -93,11 +104,74 @@ def fetch_with_retry(region: str, limit: int) -> dict:
             time.sleep(delay)
 
 
+def fetch_clean(region: str, limit: int) -> dict:
+    data = fetch_with_retry(region, limit)
+    obj_feed = data["feed"]
+    results = obj_feed["results"]
+
+    for result in results:
+        result.pop("artworkUrl100", "")
+
+    return data
+
+
+def _write_atomic(path: str | Path, data: dict) -> None:
+    file = Path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file.with_suffix(file.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, file)
+
+
+def extract_region(region: str, limit: int, run_date: str) -> None:
+    raw = ROOT / "data" / "raw" / f"scope={region}" / f"dt={run_date}"
+    success_marker = raw / "_SUCCESS"
+
+    data = fetch_clean(region, limit)
+    file = raw / "chart.json"
+    obj_feed = data["feed"]
+    total_result = len(_as_list(obj_feed["results"]))
+    feed_updated = obj_feed.get("updated", "")
+
+    if total_result != limit:
+        raise AppleMusicFatalError(
+            f"Invalid result region {region} : request {limit}, get {total_result}"
+        )
+
+    Path(success_marker).unlink(missing_ok=True)
+
+    _write_atomic(file, data)
+
+    status = {
+        "region": region,
+        "fetched_at": datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "run_date": run_date,
+        "limit": limit,
+        "total_songs": total_result,
+        "feed_updated": feed_updated,
+    }
+
+    _write_atomic(success_marker, status)
+
+
 def main():
-    regions = ["id", "us"]
-    for region in regions:
-        print(fetch_with_retry(region, 100))
+    gagal = 0
+    run_date = datetime.now(WIB).strftime("%Y-%m-%d")
+    limit_proses = 100
+
+    for region in REGIONS:
+        try:
+            extract_region(region, limit_proses, run_date)
+        except AppleMusicFatalError as e:
+            print(e)
+            gagal = 1
+
+    if gagal == 1:
+        return 1
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
