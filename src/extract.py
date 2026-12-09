@@ -6,6 +6,10 @@ from pathlib import Path
 import json
 import os
 from datetime import datetime, timezone, timedelta
+import logging
+
+logger = logging.getLogger(__name__)
+
 
 TIMEOUT_SECOND = 60
 DELAY_REQ_SECONDS = 1.0
@@ -99,7 +103,7 @@ def fetch_with_retry(region: str, limit: int) -> dict:
                 raise AppleMusicFatalError(
                     f"Failed after {attempt} attempts : {e}"
                 ) from e
-            print(f"{region} : Retrying {attempt}x : {e}")
+            logger.warning("%s : Retrying %dx : %s", region, attempt, e)
             delay = BASE_DELAY * (2**attempt) + random.uniform(0, 1)
             time.sleep(delay)
 
@@ -143,9 +147,11 @@ def extract_region(region: str, limit: int, run_date: str) -> None:
 
     _write_atomic(file, data)
 
+    now = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S %Z")
+
     status = {
         "region": region,
-        "fetched_at": datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "fetched_at": now,
         "run_date": run_date,
         "limit": limit,
         "total_songs": total_result,
@@ -154,9 +160,11 @@ def extract_region(region: str, limit: int, run_date: str) -> None:
 
     _write_atomic(success_marker, status)
 
+    logger.info("Extract region %s success for date %s at %s", region, run_date, now)
+
 
 def main():
-    gagal = 0
+    gagal = []
     run_date = datetime.now(WIB).strftime("%Y-%m-%d")
     limit_proses = 100
 
@@ -164,14 +172,20 @@ def main():
         try:
             extract_region(region, limit_proses, run_date)
         except AppleMusicFatalError as e:
-            print(e)
-            gagal = 1
+            gagal.append(region)
+            logger.error("region %s error : %s", region, e)
 
-    if gagal == 1:
+    logger.info("Selesai. Gagal: %s", gagal or "tidak ada")
+
+    if gagal:
         return 1
 
     return 0
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    )
     sys.exit(main())
