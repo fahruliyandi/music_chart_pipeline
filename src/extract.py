@@ -2,14 +2,16 @@ import requests
 import time
 import random
 import sys
-from pathlib import Path
 import json
-import os
 from datetime import datetime, timezone, timedelta
 import logging
+import boto3
+from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
+load_dotenv()
+s3 = boto3.client("s3")
 
 TIMEOUT_SECOND = 60
 DELAY_REQ_SECONDS = 1.0
@@ -18,8 +20,8 @@ MAX_ATTEMPT = 3
 BASE_DELAY = 2
 MAX_LIMIT = 100
 REGIONS = ["id", "us"]
-ROOT = Path(__file__).resolve().parents[1]
 WIB = timezone(timedelta(hours=7))
+S3_BUCKET = "fahrul-music-chart-raw"
 
 
 class AppleMusicRetryableError(Exception):
@@ -119,21 +121,28 @@ def fetch_clean(region: str, limit: int) -> dict:
     return data
 
 
-def _write_atomic(path: str | Path, data: dict) -> None:
-    file = Path(path)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = file.with_suffix(file.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, file)
+def _write_to_s3(bucket: str, key: str, data: dict) -> None:
+    s3.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+        ContentType="application/json",
+    )
+
+
+def _delete_from_s3(bucket: str, key: str) -> None:
+    s3.delete_object(
+        Bucket=bucket,
+        Key=key,
+    )
 
 
 def extract_region(region: str, limit: int, run_date: str) -> None:
-    raw = ROOT / "data" / "raw" / f"scope={region}" / f"dt={run_date}"
-    success_marker = raw / "_SUCCESS"
+    prefix = f"raw/scope={region}/dt={run_date}/"
+    success_marker = prefix + "_SUCCESS"
 
     data = fetch_clean(region, limit)
-    file = raw / "chart.json"
+    file = prefix + "chart.json"
     obj_feed = data["feed"]
     total_result = len(_as_list(obj_feed["results"]))
     feed_updated = obj_feed.get("updated", "")
@@ -143,9 +152,9 @@ def extract_region(region: str, limit: int, run_date: str) -> None:
             f"Invalid result region {region} : request {limit}, get {total_result}"
         )
 
-    Path(success_marker).unlink(missing_ok=True)
+    _delete_from_s3(S3_BUCKET, success_marker)
 
-    _write_atomic(file, data)
+    _write_to_s3(S3_BUCKET, file, data)
 
     now = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S %Z")
 
@@ -158,7 +167,7 @@ def extract_region(region: str, limit: int, run_date: str) -> None:
         "feed_updated": feed_updated,
     }
 
-    _write_atomic(success_marker, status)
+    _write_to_s3(S3_BUCKET, success_marker, status)
 
     logger.info("Extract region %s success for date %s at %s", region, run_date, now)
 
