@@ -1,7 +1,6 @@
 import requests
 import time
 import random
-import sys
 import json
 from datetime import datetime, timezone, timedelta
 import logging
@@ -29,6 +28,10 @@ class AppleMusicRetryableError(Exception):
 
 
 class AppleMusicFatalError(Exception):
+    pass
+
+
+class AppleMusicExtractFailedError(Exception):
     pass
 
 
@@ -192,9 +195,19 @@ def main():
     return 0
 
 
+def lambda_handler(event, context):
+
+    logger.setLevel(logging.INFO)
+    result = main()
+    if result == 1:
+        raise AppleMusicExtractFailedError("Extraction failed. Please check log")
+
+
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s")
     )
-    sys.exit(main())
+    logger.addHandler(handler)
+    lambda_handler({}, None)
