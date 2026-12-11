@@ -70,6 +70,7 @@ Catatan field:
 - Artinya 5xx di sumber ini tidak selalu sementara. Kalau limit salah, retry cuma buang waktu → limit divalidasi sebelum request.
 - 502 Bad Gateway juga pernah muncul pada limit 100 (1 Des 20:47 WIB) → retry 5xx tetap perlu.
 - Konsekuensi untuk timeout: harus lebih dari 30 detik, kalau tidak 504 tidak akan pernah terlihat sebagai status code.
+- **Update 11 Des (run pertama di Lambda):** chart `us` dengan limit **100** dibalas **504 dua kali** (masing-masing setelah ~30 detik), lalu sukses di percobaan ketiga. Jadi 504 **bukan hanya** tanda limit salah; bisa juga gangguan sementara di sisi Apple. Memasukkan 5xx ke retryable sudah benar.
 
 ### Cek 3 — frekuensi update (1–3 Des)
 
