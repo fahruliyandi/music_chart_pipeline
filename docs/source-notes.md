@@ -71,6 +71,9 @@ Catatan field:
 - 502 Bad Gateway juga pernah muncul pada limit 100 (1 Des 20:47 WIB) → retry 5xx tetap perlu.
 - Konsekuensi untuk timeout: harus lebih dari 30 detik, kalau tidak 504 tidak akan pernah terlihat sebagai status code.
 - **Update 11 Des (run pertama di Lambda):** chart `us` dengan limit **100** dibalas **504 dua kali** (masing-masing setelah ~30 detik), lalu sukses di percobaan ketiga. Jadi 504 **bukan hanya** tanda limit salah; bisa juga gangguan sementara di sisi Apple. Memasukkan 5xx ke retryable sudah benar.
+- **Update 12 Des (run otomatis pertama, 07:00 WIB):** `id` kena 504 lalu 502, sukses di percobaan **ketiga (terakhir)**; `us` kena 504 sekali lalu sukses. Total 85,5 detik.
+- Rekap sejauh ini: **3 dari 4** fetch (11 Des malam + 12 Des pagi, 2 region) kena 5xx di percobaan pertama. 5xx dari Apple hampir rutin, bukan kejadian langka.
+- Keputusan (12 Des): `MAX_ATTEMPT` tetap **3**. Kalau habis, Lambda async retry mengulang seluruh run sampai 2x (~1 dan ~2 menit kemudian) → efektif sampai 9 percobaan per region; aman karena rerun idempotent (timpa). Konsekuensi: email alarm bisa datang walaupun ulangan Lambda akhirnya sukses → cek `_SUCCESS` tanggal itu di S3 dulu.
 
 ### Cek 3 — frekuensi update (1–3 Des)
 
