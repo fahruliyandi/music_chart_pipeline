@@ -1,46 +1,44 @@
-import time
 import requests
+import time
 import random
 import json
-import os
-import logging
-import sys
-from pathlib import Path
-from typing import Iterator
 from datetime import datetime, timezone, timedelta
+import logging
+import boto3
 from dotenv import load_dotenv
 
-BASE_URL = "https://ws.audioscrobbler.com/2.0/"
-SCOPES = {
-    "ID": {"method": "geo.gettoptracks", "country": "Indonesia"},
-    "GLOBAL": {"method": "chart.gettoptracks"},
-}
-MIN_REQUEST_SECONDS = 1.0
-TIMEOUT_SECONDS = 30
-RETRYABLE_ERRORS = {8, 11, 16, 29}
-MAX_ATTEMPTS = 3
-BASE_DELAY_SECONDS = 1
-MAX_PAGE = 4
-ROOT_DIR = Path(__file__).resolve().parents[1]
-RAW = ROOT_DIR / "data" / "raw"
-LIMIT = 50
-wib = timezone(timedelta(hours=7))
+logger = logging.getLogger(__name__)
 
-logger = logging.getLogger("extract")
+load_dotenv()
+s3 = boto3.client("s3")
+
+TIMEOUT_SECOND = 60
+DELAY_REQ_SECONDS = 1.0
+BASE_URL = "https://rss.marketingtools.apple.com/api/v2/"
+MAX_ATTEMPT = 3
+BASE_DELAY = 2
+MAX_LIMIT = 100
+REGIONS = ["id", "us"]
+WIB = timezone(timedelta(hours=7))
+S3_BUCKET = "fahrul-music-chart-raw"
 
 
-class LastFMRetryableError(Exception):
+class AppleMusicRetryableError(Exception):
     pass
 
 
-class LastFMFatalError(Exception):
+class AppleMusicFatalError(Exception):
+    pass
+
+
+class AppleMusicExtractFailedError(Exception):
     pass
 
 
 def _as_list(x) -> list:
-    if x is None:
+    if not x:
         return []
-    return list(x) if isinstance(x, list) else [x]
+    return x if isinstance(x, list) else [x]
 
 
 _last_request = 0.0
@@ -48,195 +46,168 @@ _last_request = 0.0
 
 def _throttle() -> None:
     global _last_request
-    wait = MIN_REQUEST_SECONDS - (time.monotonic() - _last_request)
-    if wait > 0:
-        time.sleep(wait)
+    delay = DELAY_REQ_SECONDS - (time.monotonic() - _last_request)
+    if delay > 0:
+        time.sleep(delay)
     _last_request = time.monotonic()
 
 
-def fetch_page(params: dict) -> dict:
+def fetch(region: str, limit: int) -> dict:
+
+    if limit > MAX_LIMIT or limit <= 0:
+        raise AppleMusicFatalError(f"{region} : Limit is invalid :{limit}")
+
+    if region not in REGIONS:
+        raise AppleMusicFatalError(f"region {region} is not in {REGIONS} ")
 
     _throttle()
 
     try:
-        res = requests.get(BASE_URL, params=params, timeout=TIMEOUT_SECONDS)
-    except (requests.Timeout, requests.ConnectionError) as e:
-        raise LastFMRetryableError(f"Http error : {type(e).__name__}") from e
+        res = requests.get(
+            BASE_URL + f"{region}/music/most-played/{limit}/songs.json",
+            timeout=TIMEOUT_SECOND,
+        )
+    except (requests.ConnectionError, requests.Timeout) as e:
+        raise AppleMusicRetryableError(
+            f"{region} Error connection get : {type(e).__name__}"
+        ) from e
 
     if res.status_code >= 500 or res.status_code == 429:
-        raise LastFMRetryableError(f"Http status code : {res.status_code}")
+        raise AppleMusicRetryableError(f"{region} : Response status {res.status_code}")
+
+    if res.status_code >= 400:
+        raise AppleMusicFatalError(f"{region} : Response status {res.status_code}")
 
     try:
         data = res.json()
     except ValueError as e:
-        if res.status_code >= 400:
-            raise LastFMFatalError("Response body bukan json") from e
-        raise LastFMRetryableError("Response body bukan json") from e
+        raise AppleMusicFatalError(f"{region} : Response data is not json {e}") from e
 
-    if "error" in data:
-        code = data["error"]
-        msg = data.get("message")
-        if code in RETRYABLE_ERRORS:
-            raise LastFMRetryableError(f"LastFm Error : {code}, message : {msg}")
-        raise LastFMFatalError(f"LastFm Error : {code}, message : {msg}")
-
-    if res.status_code >= 400:
-        raise LastFMFatalError(f"Http {res.status_code} tanpa key error")
-
-    track_obj = data.get("tracks")
-    if not track_obj or "track" not in track_obj or "@attr" not in track_obj:
-        raise LastFMFatalError(
-            f"Struktur object tidak valid. key yang ada {list(data.keys())}"
-        )
-
-    attr = track_obj["@attr"]
     try:
-        curr_page = int(attr["page"])
-        total_pages = int(attr["totalPages"])
-        int(attr["total"])
-        int(attr["perPage"])
-    except (ValueError, KeyError, TypeError) as e:
-        raise LastFMFatalError(f"struktur attr tidak valid") from e
+        obj_feed = data["feed"]
+    except KeyError as e:
+        raise AppleMusicFatalError(
+            f"{region} : attribute json is invalid : {list(data.keys())}"
+        ) from e
 
-    if curr_page != params["page"]:
-        raise LastFMFatalError(
-            f"Page tidak sesuai, request {params["page"]} dapetnya {curr_page}"
-        )
+    if not isinstance(obj_feed, dict) or "results" not in obj_feed:
+        raise AppleMusicFatalError(f"{region} : Attribute data is not valid")
 
-    if len(_as_list(track_obj["track"])) == 0 and curr_page <= total_pages:
-        raise LastFMFatalError(
-            f"chart kosong padahal baru page {curr_page} dan {total_pages}"
-        )
+    if len(_as_list(obj_feed["results"])) == 0:
+        raise AppleMusicRetryableError(f"{region} : feed results is empty")
 
     return data
 
 
-def fetch_with_retry(params: dict) -> dict:
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+def fetch_with_retry(region: str, limit: int) -> dict:
+    for attempt in range(1, MAX_ATTEMPT + 1):
         try:
-            return fetch_page(params)
-        except LastFMRetryableError as e:
-            if attempt == MAX_ATTEMPTS:
-                raise LastFMFatalError(
-                    f"halaman {params["page"]} setelah {MAX_ATTEMPTS} percobaan : {e}"
+            return fetch(region, limit)
+        except AppleMusicRetryableError as e:
+            if attempt == MAX_ATTEMPT:
+                raise AppleMusicFatalError(
+                    f"Failed after {attempt} attempts : {e}"
                 ) from e
-            delay = BASE_DELAY_SECONDS * 2 ** (attempt - 1) + random.uniform(1, 0)
-            logger.warning(
-                "Halaman %s percobaan %d/%d gagal %s. coba lagi dalam %.1f detik",
-                params["page"],
-                attempt,
-                MAX_ATTEMPTS,
-                e,
-                delay,
-            )
+            logger.warning("%s : Retrying %dx : %s", region, attempt, e)
+            delay = BASE_DELAY * (2**attempt) + random.uniform(0, 1)
             time.sleep(delay)
 
 
-def iter_page(params: dict) -> Iterator[tuple[int, dict]]:
-    for page in range(1, MAX_PAGE + 1):
-        data = fetch_with_retry({**params, "page": page})
-        tracks = _as_list(data["tracks"]["track"])
+def fetch_clean(region: str, limit: int) -> dict:
+    data = fetch_with_retry(region, limit)
+    obj_feed = data["feed"]
+    results = obj_feed["results"]
 
-        if not tracks:
-            return
+    for result in results:
+        result.pop("artworkUrl100", "")
 
-        for track in tracks:
-            for k in ("streamable", "image"):
-                track.pop(k, None)
-
-        yield page, data
-
-        if page >= int(data["tracks"]["@attr"]["totalPages"]):
-            return
+    return data
 
 
-def _write_atomic_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
+def _write_to_s3(bucket: str, key: str, data: dict) -> None:
+    s3.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+        ContentType="application/json",
+    )
 
 
-def extract_scope(scope: str, params: dict, run_date: str) -> None:
-    output_dir = RAW / "chart" / f"scope={scope}" / f"dt={run_date}"
-    success_marker = output_dir / "_SUCCESS"
+def _delete_from_s3(bucket: str, key: str) -> None:
+    s3.delete_object(
+        Bucket=bucket,
+        Key=key,
+    )
 
-    success_marker.unlink(missing_ok=True)
 
-    source_total = None
-    total_pages = 0
-    tracks_total = 0
-    per_pages = None
+def extract_region(region: str, limit: int, run_date: str) -> None:
+    prefix = f"raw/scope={region}/dt={run_date}/"
+    success_marker = prefix + "_SUCCESS"
 
-    for page, data in iter_page(params):
-        tracks_obj = data["tracks"]
-        n = len(_as_list(tracks_obj["track"]))
-        if source_total is None:
-            source_total = int(tracks_obj["@attr"]["total"])
-            per_pages = int(tracks_obj["@attr"]["perPage"])
-        _write_atomic_json(output_dir / f"page={page}.json", data)
-        total_pages += 1
-        tracks_total += n
-        logger.info("scope=%s page=%d lagu=%d", scope, page, n)
+    data = fetch_clean(region, limit)
+    file = prefix + "chart.json"
+    obj_feed = data["feed"]
+    total_result = len(_as_list(obj_feed["results"]))
+    feed_updated = obj_feed.get("updated", "")
 
-    if total_pages == 0:
-        raise LastFMFatalError("Chart kosong: halaman 1 tidak berisi lagu")
-
-    expected = min(MAX_PAGE * per_pages, source_total)
-    if expected != tracks_total:
-        raise LastFMFatalError(
-            f"Rekonsiliasi gagal: terekstrak {tracks_total} lagu, "
-            f"seharusnya {expected} (total di sumber {source_total})"
+    if total_result != limit:
+        raise AppleMusicFatalError(
+            f"Invalid result region {region} : request {limit}, get {total_result}"
         )
 
-    manifest = {
-        "scope": scope,
+    _delete_from_s3(S3_BUCKET, success_marker)
+
+    _write_to_s3(S3_BUCKET, file, data)
+
+    now = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    status = {
+        "region": region,
+        "fetched_at": now,
         "run_date": run_date,
-        "total_pages": total_pages,
-        "total_tracks": tracks_total,
-        "expected": expected,
-        "per_page": per_pages,
-        "source_total": source_total,
-        "run_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "limit": limit,
+        "total_songs": total_result,
+        "feed_updated": feed_updated,
     }
 
-    _write_atomic_json(success_marker, manifest)
-    logger.info(
-        "Scope %s sukses. %d halaman. total track %d. sesuai expected",
-        scope,
-        total_pages,
-        tracks_total,
-    )
+    _write_to_s3(S3_BUCKET, success_marker, status)
+
+    logger.info("Extract region %s success for date %s at %s", region, run_date, now)
 
 
-def main() -> int:
+def main():
+    gagal = []
+    run_date = datetime.now(WIB).strftime("%Y-%m-%d")
+    limit_proses = 100
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    for region in REGIONS:
+        try:
+            extract_region(region, limit_proses, run_date)
+        except AppleMusicFatalError as e:
+            gagal.append(region)
+            logger.error("region %s error : %s", region, e)
 
-    run_date = datetime.now(wib).strftime("%Y-%m-%d")
-    load_dotenv(ROOT_DIR / ".env")
-    API_KEY = os.environ.get("API_KEY")
-    if not API_KEY:
-        logger.error("API_KEY tidak ditemukan pada file .env")
+    logger.info("Selesai. Gagal: %s", gagal or "tidak ada")
+
+    if gagal:
         return 1
 
-    common = {
-        "limit": LIMIT,
-        "api_key": API_KEY,
-        "format": "json",
-    }
-
-    for scope, scope_params in SCOPES.items():
-        try:
-            extract_scope(scope, {**common, **scope_params}, run_date)
-        except LastFMFatalError as e:
-            logger.error("Scope %s GAGAL : %s", scope, e)
-            return 1
     return 0
 
 
+def lambda_handler(event, context):
+
+    logger.setLevel(logging.INFO)
+    result = main()
+    if result == 1:
+        raise AppleMusicExtractFailedError("Extraction failed. Please check log")
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s")
+    )
+    logger.addHandler(handler)
+    lambda_handler({}, None)
