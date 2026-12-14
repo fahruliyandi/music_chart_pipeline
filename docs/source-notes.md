@@ -74,6 +74,9 @@ Catatan field:
 - **Update 12 Des (run otomatis pertama, 07:00 WIB):** `id` kena 504 lalu 502, sukses di percobaan **ketiga (terakhir)**; `us` kena 504 sekali lalu sukses. Total 85,5 detik.
 - Rekap sejauh ini: **3 dari 4** fetch (11 Des malam + 12 Des pagi, 2 region) kena 5xx di percobaan pertama. 5xx dari Apple hampir rutin, bukan kejadian langka.
 - Keputusan (12 Des): `MAX_ATTEMPT` tetap **3**. Kalau habis, Lambda async retry mengulang seluruh run sampai 2x (~1 dan ~2 menit kemudian) → efektif sampai 9 percobaan per region; aman karena rerun idempotent (timpa). Konsekuensi: email alarm bisa datang walaupun ulangan Lambda akhirnya sukses → cek `_SUCCESS` tanggal itu di S3 dulu.
+- **Update 13 Des — skenario itu terjadi.** Run 07:00: `id` 504→502→502, `us` 504→504→504 → dua region gagal, Lambda raise → alarm email 07:03. Ulangan Lambda (~56 detik kemudian, **RequestId sama**, warm start tanpa `INIT_START`) sukses dua region dalam 5 detik; `_SUCCESS` 07:03:34/36. Data tanggal 13 selamat. Run gagal tidak menyentuh S3 (S3 baru ditulis setelah fetch sukses).
+- 14 Des: bersih, dua region selesai ~10 detik tanpa retry.
+- Pola sementara: 5xx menumpuk di sekitar 07:00 (2 dari 3 pagi), beberapa menit kemudian lancar. Belum cukup data. Opsi kalau berlanjut: geser jadwal ke 07:05 atau perpanjang backoff.
 
 ### Cek 3 — frekuensi update (1–3 Des)
 
